@@ -7,6 +7,7 @@ import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import * as THREE from "three";
 import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
 import { applyProceduralDentalColors } from "./dentalColoring";
+import { cropModelBase, detectOcclusalDirection } from "./meshCrop";
 import { segmentReferenceStage, classifyStageWithProfile, type Jaw } from "./meshsegnet/segment";
 
 export type ArchVisibility = "both" | "upper" | "lower";
@@ -58,6 +59,31 @@ interface AllStagesGeometry {
   totalCount: number;
 }
 
+// The MeshSegNet pipeline's own internal convention — every geometric
+// feature it computes (decimate.ts's cell barycenters, preprocess.ts,
+// geometricPrior.ts's normalZ/heightFraction, archBuckets.ts,
+// marginLine.ts, correctionModel.ts's inputs) treats local Z as the
+// gumline-to-crown "up" axis. That convention was set by whichever raw STL
+// axis Fortas/Cronnier's exports happen to already use as Z — the
+// pipeline was never actually axis-agnostic on its own.
+const SEGMENT_UP = new THREE.Vector3(0, 0, 1);
+
+// Three.js "up" — matches the Canvas/Stage default camera up-vector. A
+// mesh whose *geometry* is baked into SEGMENT_UP alignment (see
+// useAllStagesGeometry) still needs this separate, fixed, per-export-
+// independent adjustment applied at render time so it displays upright —
+// distinct from, and previously conflated with, SEGMENT_UP: rotating the
+// segmentation input straight onto this axis silently fed every height-
+// and normal-based feature the wrong axis on every export (Fortas and
+// Cronnier's raw ONNX signal was just strong enough to mask it; a weaker
+// signal, like Sivaprakasam's, wasn't) — verified live by reading the
+// pipeline's own bx/by/bz ranges after that version's "fix": the true,
+// small occlusal-range axis had moved to `by`, while `bz` — what every
+// height feature actually reads — had become the wide arch-plane axis on
+// every jaw checked, not just the one this was meant to fix.
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+const DISPLAY_ADJUST = new THREE.Quaternion().setFromUnitVectors(SEGMENT_UP, WORLD_UP);
+
 // Parses and colors *every* stage's jaw mesh once, eagerly, as soon as
 // `stages` is available — not lazily on first visit — so Précédent/Suivant
 // navigation is just reading an already-populated cache, never triggering
@@ -98,6 +124,22 @@ function useAllStagesGeometry(
     const cache = new Map<number, GeometryState>();
     cacheRef.current = cache;
     processedRef.current = 0;
+    // One rotation for the whole jaw, derived once from the first stage
+    // that parses successfully — every stage of the same jaw/export shares
+    // the same coordinate convention (verified across all real exports
+    // checked), and computing it once keeps the rotation stable while
+    // navigating between stages instead of jittering per stage. Baked
+    // directly into every stage's geometry (not just applied at render
+    // time) so the MeshSegNet pipeline itself — which assumes Z is the
+    // occlusal/"up" axis in every height and normal-orientation feature it
+    // computes — sees the same corrected orientation as what's on screen.
+    // A prior version only rotated the displayed <mesh>, leaving
+    // segmentReferenceStage() to run on the raw, unrotated geometry: on the
+    // one real export whose true occlusal axis isn't Z, every height- and
+    // normal-based signal in the pipeline was silently computed against the
+    // wrong axis, which is what was actually behind that export's
+    // segmentation collapsing — not a model or training-data limitation.
+    let bakedQuaternion: THREE.Quaternion | null = null;
 
     (async () => {
       // Parse every stage up front and show an instant procedural ivory/
@@ -110,10 +152,44 @@ function useAllStagesGeometry(
           const loader = new STLLoader();
           // Copy the buffer: STLLoader.parse reads it as-is and we don't
           // want downstream consumers of the original ArrayBuffer affected.
-          const geometry = loader.parse(buffer.slice(0)) as THREE.BufferGeometry & {
+          let geometry = loader.parse(buffer.slice(0)) as THREE.BufferGeometry & {
             hasColors?: boolean;
           };
+          const hadColors = geometry.hasColors;
+          // Some 3Shape export configurations keep a full physical-model
+          // pedestal below the gumline (verified up to ~38mm on a real
+          // export) instead of trimming at the gum like most exports do.
+          // With no relative jaw repositioning anywhere in this app (see
+          // meshCrop.ts), that bulk overlaps between arches and can bury
+          // one jaw's teeth entirely behind the other's pedestal. No-op on
+          // exports that are already gum-trimmed.
+          geometry = cropModelBase(geometry) as typeof geometry;
+          geometry.hasColors = hadColors;
           geometry.computeVertexNormals();
+          if (!bakedQuaternion) {
+            // Rotates this jaw's own gumline-to-crown axis onto SEGMENT_UP
+            // (local Z), whichever raw STL axis that turns out to be for
+            // this export (see meshCrop.ts's detectOcclusalDirection) —
+            // replacing a rotation that used to hard-code STL-Z as that
+            // axis always. For an export where STL-Z genuinely is the
+            // occlusal axis (every export checked except one), this is a
+            // no-op rotation, so already-correct renders/features don't
+            // change. For the export where it wasn't (occlusal axis was Y
+            // there), leaving it unrotated fed every Z/normalZ-based
+            // feature the wrong axis — verified live: that export's raw
+            // ONNX signal alone was too weak to survive it.
+            const occlusal = detectOcclusalDirection(geometry);
+            bakedQuaternion = new THREE.Quaternion().setFromUnitVectors(occlusal, SEGMENT_UP);
+          }
+          // Bake into the actual vertex/normal data (not just an Object3D
+          // transform at render time) so every downstream consumer of this
+          // geometry — segmentReferenceStage and classifyStageWithProfile —
+          // agrees on which axis is "up" in the same sense every other
+          // feature in the pipeline already does (Z). Rendering needs a
+          // *different* axis (Three.js/Stage's Y-up convention) — applied
+          // separately, at display time, via DISPLAY_ADJUST below, not
+          // baked in here.
+          geometry.applyQuaternion(bakedQuaternion);
           // Plain 3Shape STL exports carry no color at all. The one
           // exception is the "Magics" binary STL color extension, which
           // STLLoader already decodes into a real per-facet "color"
@@ -180,7 +256,11 @@ function useAllStagesGeometry(
     };
   }, [stages, jaw, toothColor, gumColor]);
 
-  return { states: cacheRef.current, processedCount: processedRef.current, totalCount: stages.length };
+  return {
+    states: cacheRef.current,
+    processedCount: processedRef.current,
+    totalCount: stages.length,
+  };
 }
 
 // Enamel-like material: low metalness, a soft clearcoat for the moist/glossy
@@ -199,10 +279,15 @@ function JawMesh({
   // procedural/AI-classified estimate computed in useAllStagesGeometry).
   // The material color is left white so it doesn't tint them; fallbackColor
   // only kicks in for the unexpected case where no color attribute made it
-  // through.
+  // through. Geometry arrives baked onto SEGMENT_UP (local Z) — the
+  // pipeline's own convention, not Three.js's — so it still needs
+  // DISPLAY_ADJUST here to sit upright on screen. Fixed and the same for
+  // every jaw (unlike the old per-export quaternion this replaced): it
+  // only corrects the Z-up-vs-Y-up convention mismatch, never which raw
+  // STL axis was occlusal.
   const hasVertexColors = geometry.hasAttribute("color");
   return (
-    <mesh geometry={geometry} rotation={[-Math.PI / 2, 0, 0]} castShadow receiveShadow>
+    <mesh geometry={geometry} quaternion={DISPLAY_ADJUST} castShadow receiveShadow>
       <meshPhysicalMaterial
         color={hasVertexColors ? "#ffffff" : fallbackColor}
         vertexColors={hasVertexColors}
@@ -561,11 +646,17 @@ export default function STLViewer({ stages }: Viewer3DProps) {
             >
               {(visibility === "both" || visibility === "upper") &&
                 upper.geometry && (
-                  <JawMesh geometry={upper.geometry} fallbackColor={UPPER_TOOTH_COLOR} />
+                  <JawMesh
+                    geometry={upper.geometry}
+                    fallbackColor={UPPER_TOOTH_COLOR}
+                  />
                 )}
               {(visibility === "both" || visibility === "lower") &&
                 lower.geometry && (
-                  <JawMesh geometry={lower.geometry} fallbackColor={LOWER_TOOTH_COLOR} />
+                  <JawMesh
+                    geometry={lower.geometry}
+                    fallbackColor={LOWER_TOOTH_COLOR}
+                  />
                 )}
             </Stage>
             <OrbitControls
