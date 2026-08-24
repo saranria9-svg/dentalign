@@ -51,6 +51,26 @@ export function buildFeaturesAndAdjacency(geometry: THREE.BufferGeometry): Featu
   const normalX = new Float64Array(nCells);
   const normalY = new Float64Array(nCells);
   const normalZ = new Float64Array(nCells);
+  // bx/by/bz are deliberately computed from the *un-centered* vertex
+  // positions (posAttr, not px/py/pz) — every caller of this function
+  // eventually hands them to upsampleLabelsToFullRes alongside barycenters
+  // fullResCellBarycenters() computes straight from the original mesh with
+  // no centering at all. Centering bx/by/bz here (mean-subtracting this
+  // decimated mesh's own centroid, which is a different point than the
+  // full-resolution mesh sees) put the two barycenter sets in different
+  // coordinate frames whenever that centroid is far from the origin —
+  // silently true on the one real export needing a real (non-identity)
+  // occlusal-alignment rotation, since rotating a mesh with
+  // BufferGeometry.applyQuaternion pivots around the origin, not the
+  // mesh's own center, and swings its centroid far out. Every full-res
+  // nearest-neighbour query then missed the decimated point cloud
+  // entirely and silently fell back to gingiva for the whole arch — not a
+  // graph-cut or correction-model problem at all, verified live by
+  // comparing this function's own bx/by/bz range to the decimated labels'
+  // (correctly split, correctly signed) against the upsampled full-
+  // resolution labels (100% gingiva) on that export. Normals are
+  // unaffected either way — cross(b-a, c-a) cancels out any constant
+  // offset — so only this average needed to change.
   const bx = new Float64Array(nCells);
   const by = new Float64Array(nCells);
   const bz = new Float64Array(nCells);
@@ -64,9 +84,9 @@ export function buildFeaturesAndAdjacency(geometry: THREE.BufferGeometry): Featu
     e1.subVectors(b, a); e2.subVectors(c, a);
     n.crossVectors(e1, e2).normalize();
     normalX[t] = n.x; normalY[t] = n.y; normalZ[t] = n.z;
-    bx[t] = (a.x + b.x + c.x) / 3;
-    by[t] = (a.y + b.y + c.y) / 3;
-    bz[t] = (a.z + b.z + c.z) / 3;
+    bx[t] = (posAttr.getX(i0) + posAttr.getX(i1) + posAttr.getX(i2)) / 3;
+    by[t] = (posAttr.getY(i0) + posAttr.getY(i1) + posAttr.getY(i2)) / 3;
+    bz[t] = (posAttr.getZ(i0) + posAttr.getZ(i1) + posAttr.getZ(i2)) / 3;
   }
 
   const meanX = mean(px), meanY = mean(py), meanZ = mean(pz);

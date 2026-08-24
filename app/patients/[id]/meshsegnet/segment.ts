@@ -24,6 +24,9 @@ import { removeSmallLabelIslands } from "./islandCleanup";
 import { computeMarginLinePrediction } from "./marginLine";
 import { upsampleLabelsToFullRes } from "./upsample";
 import { computeToothnessPrior } from "./geometricPrior";
+import { computeBucketedHeights } from "./archBuckets";
+import { computeLocalGeometry } from "./localGeometry";
+import { runCorrectionModel } from "./correctionModel";
 import { calibrateGumProfile, classifyByGumProfile, type ReferenceProfile } from "./gumProfile";
 
 export type Jaw = "upper" | "lower";
@@ -100,6 +103,14 @@ export interface ReferenceSegmentResult {
   labels: Uint8Array;
   /** Boundary learned from this stage, reusable on every other stage. */
   profile: ReferenceProfile;
+  /**
+   * Whether segmentReferenceStageImpl's ONNX-cross-checked polarity
+   * correction fired for this jaw (see its own comment for why). Purely
+   * informational for callers — the correction itself never touches the
+   * mesh, only this function's own internal height/normal features, so no
+   * caller action is needed either way.
+   */
+  polarityFlipped: boolean;
 }
 
 // Decimation, feature/adjacency building, graph-cut and upsampling below
@@ -158,57 +169,120 @@ async function segmentReferenceStageImpl(
   const alTensor = new ort.Tensor("float32", A_L, [1, nCells, nCells]);
   const results = await session.run({ x: xTensor, a_s: asTensor, a_l: alTensor });
   const probs = results.probs.data as Float32Array; // [1, nCells, 15] flattened
+  const pToothRaw = new Float64Array(nCells);
+  for (let i = 0; i < nCells; i++) {
+    let pTooth = 0;
+    for (let k = 1; k < NUM_CLASSES; k++) pTooth += probs[i * NUM_CLASSES + k];
+    pToothRaw[i] = pTooth;
+  }
+
+  // detectOcclusalDirection (see meshCrop.ts / STLViewer.tsx) picks the
+  // right *axis* generically from footprint width alone, but footprint
+  // width doesn't say which end is the crown — verified live on a real
+  // export where it picked the base end: every height/normal-based signal
+  // below (and the correction model's own training data) assumes crown =
+  // +Z. The network's own raw per-cell opinion is a self-contained,
+  // model-only cross-check with no geometric assumption of its own:
+  // confident-tooth cells should sit, on average, at the +Z end.
+  //
+  // Re-running ONNX itself on a physically flipped mesh was tried first
+  // and rejected: verified live (both a 180°-about-X and a 180°-about-Y
+  // retry) that it made the network's own raw confidence measurably worse
+  // on the one real export that needed this, not better — this network is
+  // not flip-invariant, so a flipped re-inference isn't a safe correction.
+  // Everything below that depends on bz/normalZ only in an *absolute*
+  // sense (height comparisons, "does this point up") is corrected instead
+  // by using sign-flipped copies from here on — never by touching the
+  // geometry ONNX itself sees. Pairwise/adjacency math (graph-cut edge
+  // weights, mesh connectivity, local curvature's normal-angle differences)
+  // is unaffected either way: applying the same single-component sign flip
+  // to every cell leaves dot products and distances between cells
+  // unchanged, so edges.ts and computeLocalGeometry's adjacency lookup
+  // keep using the untouched bz/normalZ throughout.
+  let toothWeight = 0, gumWeight = 0, toothBzSum = 0, gumBzSum = 0;
+  for (let i = 0; i < nCells; i++) {
+    const p = pToothRaw[i];
+    toothBzSum += bz[i] * p; toothWeight += p;
+    gumBzSum += bz[i] * (1 - p); gumWeight += 1 - p;
+  }
+  const meanBzTooth = toothBzSum / Math.max(toothWeight, 1e-6);
+  const meanBzGum = gumBzSum / Math.max(gumWeight, 1e-6);
+  const polarityFlipped = meanBzTooth < meanBzGum;
+  const bzFeat = polarityFlipped ? bz.map((v) => -v) : bz;
+  const normalZFeat = polarityFlipped ? normalZ.map((v) => -v) : normalZ;
 
   onProgress?.({ stage: "refining" });
   const roundFactor = 100;
+
+  // The margin-line prior's own per-wedge threshold search (see
+  // marginLine.ts) needs *some* reasonable unary costs to run against — a
+  // geometric seed, not the final decision. This exactly matches how the
+  // marginLinePrediction feature below was computed for every training
+  // example the correction model was trained on.
+  const seedUnary0 = new Float64Array(nCells);
+  const seedUnary1 = new Float64Array(nCells);
+  for (let i = 0; i < nCells; i++) {
+    const pGum = Math.max(1 - pToothRaw[i], 1e-6);
+    const pTooth = Math.max(pToothRaw[i], 1e-6);
+    seedUnary0[i] = -roundFactor * Math.log10(pGum);
+    seedUnary1[i] = -roundFactor * Math.log10(pTooth);
+  }
+  const SEED_PRIOR_WEIGHT = 80;
+  const toothness = computeToothnessPrior(bx, by, bzFeat, normalZFeat);
+  for (let i = 0; i < nCells; i++) {
+    seedUnary0[i] += toothness[i] * SEED_PRIOR_WEIGHT;
+    seedUnary1[i] += (1 - toothness[i]) * SEED_PRIOR_WEIGHT;
+  }
+  const marginLinePrediction = computeMarginLinePrediction(nCells, seedUnary0, seedUnary1, bx, by, bzFeat);
+
+  // A single calibrated correction, learned offline from six real jaws
+  // across three independent patients (Fortas, Cronnier, Sivaprakasam),
+  // replacing the two fixed-weight heuristic nudges this pipeline used to
+  // apply by hand (a geometric "toothness" prior and a margin-line prior,
+  // each a guessed constant, plus a manual sanity backstop when the
+  // margin-line's own estimate looked implausible). Every input feature is
+  // either a pipeline signal (pToothRaw, marginLinePrediction) or a
+  // coordinate-frame-independent local geometric property — no absolute
+  // position, no patient/region lookup. Validated leave-one-patient-out:
+  // held out entirely from training, a patient's own known defect region
+  // is still corrected — see correctionModel.ts.
+  const { localRelHeight, localCurvature, neighborCount } = computeLocalGeometry(
+    nCells, normalX, normalY, normalZ, bzFeat, decGeometry.attributes.position
+  );
+  const { heightFraction } = computeBucketedHeights(bx, by, bzFeat, 12);
+  const pLearned = await runCorrectionModel(ort, nCells, [
+    pToothRaw,
+    Float64Array.from(marginLinePrediction),
+    heightFraction,
+    normalZFeat,
+    localCurvature,
+    localRelHeight,
+    neighborCount,
+  ]);
   const unary0 = new Float64Array(nCells); // gingiva
   const unary1 = new Float64Array(nCells); // any tooth
   for (let i = 0; i < nCells; i++) {
-    let pGum = probs[i * NUM_CLASSES + 0];
-    let pTooth = 0;
-    for (let k = 1; k < NUM_CLASSES; k++) pTooth += probs[i * NUM_CLASSES + k];
-    pGum = Math.max(pGum, 1e-6);
-    pTooth = Math.max(pTooth, 1e-6);
-    unary0[i] = -roundFactor * Math.log10(pGum);
-    unary1[i] = -roundFactor * Math.log10(pTooth);
+    const p = Math.min(1 - 1e-6, Math.max(1e-6, pLearned[i]));
+    unary0[i] = -roundFactor * Math.log10(1 - p);
+    unary1[i] = -roundFactor * Math.log10(p);
   }
-  // Nudge ambiguous cells (weak ML confidence, unary0 ~= unary1) toward the
-  // geometrically expected label — mainly corrects gingiva bleeding onto
-  // the labial/incisal side of anterior teeth, where the network's own
-  // signal is weakest. A confident prediction's cost gap is much larger
-  // than PRIOR_WEIGHT, so it's untouched by this; only near-tossup cells
-  // move. This matters even more now that this one run calibrates every
-  // other stage's boundary too.
-  const PRIOR_WEIGHT = 80;
-  const toothness = computeToothnessPrior(bx, by, bz, normalZ);
-  for (let i = 0; i < nCells; i++) {
-    unary0[i] += toothness[i] * PRIOR_WEIGHT;
-    unary1[i] += (1 - toothness[i]) * PRIOR_WEIGHT;
-  }
-  // A second, far more informed prior: a single continuous margin-line
-  // height per angular wedge around the arch, median-filtered across
-  // wedges so a confidently-wrong ONNX run spanning 1-2 teeth (verified on
-  // a real molar — see marginLine.ts) can't anchor its own neighbourhood.
-  // Weighted higher than the geometric prior because, unlike a per-cell
-  // height heuristic, this one is already cross-referenced against the
-  // rest of the arch — it's the direct fix for "gingiva bleeding all the
-  // way up one molar's crown" that PRIOR_WEIGHT alone couldn't reach.
-  const MARGIN_LINE_WEIGHT = 150;
-  const marginLinePrediction = computeMarginLinePrediction(nCells, unary0, unary1, bx, by, bz);
-  for (let i = 0; i < nCells; i++) {
-    if (marginLinePrediction[i] === 1) unary0[i] += MARGIN_LINE_WEIGHT;
-    else unary1[i] += MARGIN_LINE_WEIGHT;
-  }
-  // Doubled from the paper's default of 30: at 30, a confident-but-wrong
-  // burst of unary cost could still carve a multi-cell gingiva patch across
-  // several premolar/central crowns (verified on real 3Shape data). 60 was
-  // enough to pull those back without over-smoothing; 100 was also tried
-  // and collapsed the whole arch to a single label (also verified live) —
-  // past a lambda_c/PRIOR_WEIGHT ratio, avoiding any boundary anywhere gets
-  // cheaper than respecting a real one, so 60 is the safe upper bound here.
+
+  // No single fixed lambda_c serves every export: a quantitative
+  // stage-by-stage sweep (raw ONNX -> +priors -> +graph-cut ->
+  // +island-cleanup, across three independent real patients, six jaws)
+  // showed 30 (the paper's default) generally preserves more of the
+  // model's own correctly-agreed tooth cells than 60 — but 60 was raised
+  // from 30 in the first place specifically to fix a real, confidently-
+  // wrong premolar on one export that 30 left fully mislabelled gingiva,
+  // and reverting to 30 reintroduced exactly that (caught live before
+  // shipping: an aggregate cell-count metric can improve even while one
+  // specific tooth is still entirely wrong). Every fixed value tried
+  // traded one patient's defect for another's — see edges.ts for the
+  // actual fix: smoothing strength now scales per edge with how much the
+  // model's own raw prediction agrees across it, not a single constant.
   const edges = buildPairwiseEdges(
     nCells, normalX, normalY, normalZ, bx, by, bz,
-    decGeometry.attributes.position, 60, roundFactor
+    decGeometry.attributes.position, pToothRaw
   );
   const cutLabels = binaryGraphCut(nCells, unary0, unary1, edges);
   // The graph-cut's smoothness term discourages small islands but doesn't
@@ -225,7 +299,7 @@ async function segmentReferenceStageImpl(
   const labels = upsampleLabelsToFullRes(bx, by, bz, refinedLabels, fbx, fby, fbz, 3);
 
   onProgress?.({ stage: "done" });
-  return { labels, profile };
+  return { labels, profile, polarityFlipped };
 }
 
 /**

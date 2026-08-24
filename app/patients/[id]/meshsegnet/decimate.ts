@@ -10,6 +10,18 @@
 // triangle counts per patient/jaw with no quality issue) — so hitting
 // exactly the same point count/topology as any particular reference is not
 // required, only landing in the right ballpark.
+//
+// An occlusal-axis-warped (non-uniform) version of this grid was tried to
+// concentrate resolution on the crown/tooth-gum margin instead of spending
+// it evenly across flatter gum surface — reverted (verified live): warping
+// only one axis stretches decimated cells into slivers near the crown
+// instead of shrinking them isotropically, which corrupts the per-cell
+// normal/adjacency features MeshSegNet reads and broke a jaw that
+// previously segmented correctly, even at a mild warp factor. A real fix
+// needs cells that shrink evenly in every direction near the crown (a
+// genuinely adaptive/octree-style decimation), not a single stretched
+// axis — a larger undertaking than this pass, so left as plain uniform
+// grid clustering for now.
 
 import * as THREE from "three";
 

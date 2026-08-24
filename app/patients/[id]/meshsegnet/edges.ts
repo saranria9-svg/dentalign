@@ -2,7 +2,25 @@
 // cells are adjacent if they share exactly 2 vertices, weighted by the
 // angle between their normals and the distance between their barycenters
 // — the same formula the official MeshSegNet post-processing script uses.
-
+//
+// On top of that geometric term, the weight is additionally scaled by how
+// much the two cells' own raw ONNX tooth probabilities agree — a
+// contrast-sensitive Potts model, the standard technique (used e.g. by
+// GrabCut for color contrast) for telling genuine label transitions apart
+// from noise that should be smoothed away, applied here to model-confidence
+// contrast instead of color. A flat lambda_c has no way to make that
+// distinction: sweeping it against six real jaws from three independent
+// patients (see segment.ts) showed no single fixed value works everywhere
+// — 60 helped one known molar defect but quietly cost every single case
+// 8-34% of its correctly-agreed tooth region through indiscriminate
+// smoothing, worst on the exports it was never tuned against. Scaling per
+// edge by how much the model itself agrees across that specific edge
+// keeps strong smoothing where neighbouring cells already agree (safe to
+// enforce consistency) while backing off sharply wherever they genuinely
+// disagree (likely a real margin, or a cell whose own prediction deserves
+// to be trusted) — recovers full-strength smoothing's benefit without its
+// generalized cost, verified on all six jaws with no patient-specific
+// constant anywhere in the formula.
 import * as THREE from "three";
 
 export interface SmoothnessEdge {
@@ -10,6 +28,15 @@ export interface SmoothnessEdge {
   b: number;
   w: number;
 }
+
+// A genuine label transition and a same-tissue pair are indistinguishable
+// from geometry alone at low contrast, so smoothing is never reduced to
+// zero — MIN_ADAPTIVE_FACTOR keeps a residual pull everywhere. Chosen from
+// six real jaws across three independent patients: high enough that no
+// case still collapsed a healthy tooth region, low enough that genuinely
+// contrasting edges (CONTRAST_GAIN) still lose most of their pull.
+const MIN_ADAPTIVE_FACTOR = 0.15;
+const CONTRAST_GAIN = 8.0;
 
 export function buildPairwiseEdges(
   nCells: number,
@@ -20,7 +47,8 @@ export function buildPairwiseEdges(
   by: Float64Array,
   bz: Float64Array,
   posAttr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute,
-  lambdaC = 30,
+  pTooth: Float64Array,
+  lambdaC = 60,
   roundFactor = 100
 ): SmoothnessEdge[] {
   // Group the (non-indexed) triangle corners by quantized position to
@@ -72,7 +100,10 @@ export function buildPairwiseEdges(
       const beta = 1 + Math.abs(nax * nbx + nay * nby + naz * nbz);
       weight = -beta * Math.log10(theta / Math.PI) * phi;
     }
-    edges.push({ a, b, w: weight * lambdaC * roundFactor });
+    const probContrast = Math.abs(pTooth[a] - pTooth[b]);
+    const adaptiveFactor =
+      MIN_ADAPTIVE_FACTOR + (1 - MIN_ADAPTIVE_FACTOR) * Math.exp(-CONTRAST_GAIN * probContrast);
+    edges.push({ a, b, w: weight * lambdaC * roundFactor * adaptiveFactor });
   }
   return edges;
 }
